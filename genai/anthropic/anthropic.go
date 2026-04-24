@@ -25,6 +25,7 @@ import (
 	"iter"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -32,6 +33,16 @@ import (
 	"google.golang.org/adk/model"
 	"google.golang.org/genai"
 )
+
+// AnthropicServerToolContributor is implemented by ADK tools that want to
+// inject an Anthropic server-side tool (web_search, bash, text_editor, ...)
+// into the outgoing API request. The adapter discovers contributors by
+// iterating LLMRequest.Tools and type-asserting each value; contributors
+// bypass the FunctionDeclaration path because Anthropic executes these tools
+// server-side and returns their results inline.
+type AnthropicServerToolContributor interface {
+	AnthropicToolParam() anthropic.ToolUnionParam
+}
 
 var _ model.LLM = &Model{}
 
@@ -265,11 +276,12 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 		}
 
 		// Convert tools
-		if len(req.Config.Tools) > 0 {
-			tools, err := m.convertTools(req.Config.Tools)
-			if err != nil {
-				return anthropic.MessageNewParams{}, err
-			}
+		tools, err := m.convertTools(req.Config.Tools)
+		if err != nil {
+			return anthropic.MessageNewParams{}, err
+		}
+		tools = append(tools, collectServerToolContributors(req.Tools)...)
+		if len(tools) > 0 {
 			params.Tools = tools
 		}
 
@@ -397,6 +409,32 @@ func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, er
 		FinishReason:  convertStopReason(resp.StopReason),
 		TurnComplete:  true,
 	}, nil
+}
+
+// collectServerToolContributors walks req.Tools (the map of ADK tool instances
+// attached to the request) and pulls out anything that implements
+// AnthropicServerToolContributor. Keys are sorted so the resulting slice is
+// deterministic — Go map iteration is randomised, and unordered params make
+// for flaky tests and unnecessary cache misses.
+func collectServerToolContributors(tools map[string]any) []anthropic.ToolUnionParam {
+	if len(tools) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(tools))
+	for name, t := range tools {
+		if _, ok := t.(AnthropicServerToolContributor); ok {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	out := make([]anthropic.ToolUnionParam, 0, len(names))
+	for _, name := range names {
+		out = append(out, tools[name].(AnthropicServerToolContributor).AnthropicToolParam())
+	}
+	return out
 }
 
 // convertTools transforms genai tool definitions into Anthropic's tool format (name, description, JSON schema).

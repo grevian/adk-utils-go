@@ -16,6 +16,15 @@ import (
 	"google.golang.org/genai"
 )
 
+// fakeServerTool is a minimal AnthropicServerToolContributor used to assert
+// that buildMessageParams forwards server-tool contributions without needing
+// to depend on the concrete WebSearch tool.
+type fakeServerTool struct {
+	param anthropic.ToolUnionParam
+}
+
+func (f fakeServerTool) AnthropicToolParam() anthropic.ToolUnionParam { return f.param }
+
 // Anthropic's ToolChoiceUnionParam is a discriminated union with four
 // mutually-exclusive variants (OfAuto / OfAny / OfTool / OfNone). We assert
 // on the variant pointers directly because the nested Type field uses
@@ -133,4 +142,88 @@ func TestBuildMessageParams_ToolChoice(t *testing.T) {
 			}
 		})
 	}
+}
+
+// buildMessageParams must pick up AnthropicServerToolContributor instances
+// from req.Tools and append their native params alongside any function tools
+// that came through req.Config.Tools. Without this, server-side tools
+// (web_search, bash, ...) cannot reach the wire even though ADK dispatches
+// ProcessRequest on them.
+func TestBuildMessageParams_ServerToolContributors(t *testing.T) {
+	webSearchParam := anthropic.ToolUnionParam{
+		OfWebSearchTool20250305: &anthropic.WebSearchTool20250305Param{
+			MaxUses: anthropic.Int(3),
+		},
+	}
+
+	t.Run("contributor-only request produces a single server tool", func(t *testing.T) {
+		m := &Model{modelName: "test-model"}
+		params, err := m.buildMessageParams(&model.LLMRequest{
+			Config: &genai.GenerateContentConfig{},
+			Tools:  map[string]any{"web_search": fakeServerTool{param: webSearchParam}},
+		})
+		if err != nil {
+			t.Fatalf("buildMessageParams returned error: %v", err)
+		}
+		if got := len(params.Tools); got != 1 {
+			t.Fatalf("len(params.Tools) = %d, want 1", got)
+		}
+		if params.Tools[0].OfWebSearchTool20250305 == nil {
+			t.Fatalf("expected OfWebSearchTool20250305 to be set on params.Tools[0]")
+		}
+		if got := params.Tools[0].OfWebSearchTool20250305.MaxUses.Or(0); got != 3 {
+			t.Errorf("MaxUses = %d, want 3", got)
+		}
+	})
+
+	t.Run("function tools and server tools coexist with deterministic order", func(t *testing.T) {
+		m := &Model{modelName: "test-model"}
+		params, err := m.buildMessageParams(&model.LLMRequest{
+			Config: &genai.GenerateContentConfig{
+				Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{
+					Name:        "my_func",
+					Description: "does a thing",
+				}}}},
+			},
+			// Two contributors so we can exercise the sort. "a_search" must
+			// precede "z_search" in the output regardless of map ordering.
+			Tools: map[string]any{
+				"z_search": fakeServerTool{param: anthropic.ToolUnionParam{
+					OfWebSearchTool20250305: &anthropic.WebSearchTool20250305Param{MaxUses: anthropic.Int(9)},
+				}},
+				"a_search": fakeServerTool{param: anthropic.ToolUnionParam{
+					OfWebSearchTool20250305: &anthropic.WebSearchTool20250305Param{MaxUses: anthropic.Int(1)},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildMessageParams returned error: %v", err)
+		}
+		if got := len(params.Tools); got != 3 {
+			t.Fatalf("len(params.Tools) = %d, want 3", got)
+		}
+		if params.Tools[0].OfTool == nil || params.Tools[0].OfTool.Name != "my_func" {
+			t.Errorf("expected params.Tools[0] to be OfTool(my_func), got %+v", params.Tools[0])
+		}
+		if ws := params.Tools[1].OfWebSearchTool20250305; ws == nil || ws.MaxUses.Or(0) != 1 {
+			t.Errorf("expected params.Tools[1] to be a_search (MaxUses=1), got %+v", params.Tools[1])
+		}
+		if ws := params.Tools[2].OfWebSearchTool20250305; ws == nil || ws.MaxUses.Or(0) != 9 {
+			t.Errorf("expected params.Tools[2] to be z_search (MaxUses=9), got %+v", params.Tools[2])
+		}
+	})
+
+	t.Run("non-contributor values in req.Tools are ignored", func(t *testing.T) {
+		m := &Model{modelName: "test-model"}
+		params, err := m.buildMessageParams(&model.LLMRequest{
+			Config: &genai.GenerateContentConfig{},
+			Tools:  map[string]any{"plain": struct{}{}},
+		})
+		if err != nil {
+			t.Fatalf("buildMessageParams returned error: %v", err)
+		}
+		if len(params.Tools) != 0 {
+			t.Errorf("len(params.Tools) = %d, want 0", len(params.Tools))
+		}
+	})
 }
