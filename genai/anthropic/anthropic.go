@@ -44,6 +44,27 @@ type AnthropicServerToolContributor interface {
 	AnthropicToolParam() anthropic.ToolUnionParam
 }
 
+// AnthropicServerToolResultReceiver is implemented by server-tool contributors
+// that want to receive the inline result Anthropic returns for one of their
+// tool_use blocks. The adapter calls StoreServerToolResult once per
+// web_search_tool_result (and equivalents) it sees in the response, keyed by
+// the originating tool_use ID. The contributor's Run method later reads from
+// that buffer to surface the result to the ADK as a FunctionResponse, so that
+// the FunctionCall the adapter emitted for the matching server_tool_use block
+// has a matching FunctionResponse event in the conversation trace.
+//
+// skipFollowupTurn is true when the originating response contained no regular
+// (client-side) tool_use blocks — meaning the model already produced its
+// synthesis text inline and a follow-up LLM call would be both redundant and
+// unsafe to send (after filtering, the request would end in an assistant
+// message, which Anthropic rejects). When true, Run should set
+// ctx.Actions().SkipSummarization on its FunctionResponse event so the outer
+// agent loop terminates. When false (mixed turn), Run must not skip the
+// follow-up — Anthropic still needs to see the other tools' results.
+type AnthropicServerToolResultReceiver interface {
+	StoreServerToolResult(toolUseID string, result map[string]any, skipFollowupTurn bool)
+}
+
 var _ model.LLM = &Model{}
 
 var (
@@ -143,7 +164,7 @@ func (m *Model) generate(ctx context.Context, req *model.LLMRequest) iter.Seq2[*
 			return
 		}
 
-		llmResp, err := m.convertResponse(resp)
+		llmResp, err := m.convertResponse(req, resp)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -199,7 +220,7 @@ func (m *Model) generateStream(ctx context.Context, req *model.LLMRequest) iter.
 		}
 
 		// Build final aggregated response
-		llmResp, err := m.convertResponse(&message)
+		llmResp, err := m.convertResponse(req, &message)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -245,10 +266,19 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 		}
 	}
 
+	// Server-side tools (web_search, ...) surface to the ADK as
+	// FunctionCall/FunctionResponse parts, so on follow-up turns those parts
+	// are replayed in req.Contents. They must be filtered out of the outgoing
+	// Anthropic message — those names map to native server tools, not the
+	// generic tool_use/tool_result blocks we'd otherwise emit, and Anthropic
+	// rejects the request if it sees a tool_use block referencing a name that
+	// isn't declared as a function tool.
+	serverNames := collectServerToolNames(req.Tools)
+
 	// Convert content messages
 	messages := []anthropic.MessageParam{}
 	for _, content := range req.Contents {
-		msg, err := m.convertContentToMessage(content)
+		msg, err := m.convertContentToMessage(content, serverNames)
 		if err != nil {
 			return anthropic.MessageNewParams{}, err
 		}
@@ -326,7 +356,13 @@ func (m *Model) buildMessageParams(req *model.LLMRequest) (anthropic.MessageNewP
 }
 
 // convertContentToMessage transforms a genai.Content (text, images, tool calls/results) into an Anthropic message.
-func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.MessageParam, error) {
+//
+// FunctionCall/FunctionResponse parts whose Name is in serverToolNames are
+// dropped: those refer to Anthropic server-side tools (web_search, ...) that
+// cannot legally appear as plain tool_use/tool_result blocks in an outgoing
+// request. Anthropic re-runs the search server-side on the next turn if it
+// needs it; the model retains the synthesis text from the prior turn.
+func (m *Model) convertContentToMessage(content *genai.Content, serverToolNames map[string]struct{}) (*anthropic.MessageParam, error) {
 	role := convertRoleToAnthropic(content.Role)
 
 	var blocks []anthropic.ContentBlockParamUnion
@@ -345,6 +381,9 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 		}
 
 		if part.FunctionCall != nil {
+			if _, isServer := serverToolNames[part.FunctionCall.Name]; isServer {
+				continue
+			}
 			blocks = append(blocks, anthropic.ContentBlockParamUnion{
 				OfToolUse: &anthropic.ToolUseBlockParam{
 					ID:    sanitizeToolID(part.FunctionCall.ID),
@@ -355,6 +394,9 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 		}
 
 		if part.FunctionResponse != nil {
+			if _, isServer := serverToolNames[part.FunctionResponse.Name]; isServer {
+				continue
+			}
 			responseJSON, err := json.Marshal(part.FunctionResponse.Response)
 			if err != nil {
 				return nil, fmt.Errorf("failed to marshal function response: %w", err)
@@ -371,10 +413,36 @@ func (m *Model) convertContentToMessage(content *genai.Content) (*anthropic.Mess
 }
 
 // convertResponse transforms Anthropic's response (text, tool_use blocks, usage) into the generic LLMResponse.
-func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, error) {
+//
+// Server-side tools (web_search, ...) get special handling. server_tool_use
+// blocks surface as FunctionCall parts so the ADK dispatches them through its
+// normal tool-call flow, and the matching web_search_tool_result blocks are
+// routed back into the originating tool's results buffer (via
+// AnthropicServerToolResultReceiver) so its Run method can echo them as the
+// paired FunctionResponse. Without that round-trip, conversations that use a
+// server-side tool show up in traces with no call/response pair.
+func (m *Model) convertResponse(req *model.LLMRequest, resp *anthropic.Message) (*model.LLMResponse, error) {
 	content := &genai.Content{
 		Role:  genai.RoleModel,
 		Parts: []*genai.Part{},
+	}
+
+	// Track which name produced each server_tool_use ID so we can route the
+	// matching web_search_tool_result block to the right receiver. Anthropic
+	// guarantees the use block precedes its result block in the same response.
+	serverToolNamesByID := map[string]string{}
+
+	// Detect whether this response also contains a client-side tool_use. The
+	// receiver uses this to decide whether Run should skip the follow-up LLM
+	// turn: a "lone" server-tool turn is safe to terminate (Anthropic already
+	// produced final text inline), but a mixed turn must continue so the model
+	// can see the other tool's result.
+	hasClientToolUse := false
+	for _, block := range resp.Content {
+		if _, ok := block.AsAny().(anthropic.ToolUseBlock); ok {
+			hasClientToolUse = true
+			break
+		}
 	}
 
 	// Convert content blocks
@@ -390,6 +458,25 @@ func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, er
 					Args: convertToolInput(variant.Input),
 				},
 			})
+		case anthropic.ServerToolUseBlock:
+			serverToolNamesByID[variant.ID] = string(variant.Name)
+			content.Parts = append(content.Parts, &genai.Part{
+				FunctionCall: &genai.FunctionCall{
+					ID:   variant.ID,
+					Name: string(variant.Name),
+					Args: convertToolInput(variant.Input),
+				},
+			})
+		case anthropic.WebSearchToolResultBlock:
+			toolName := serverToolNamesByID[variant.ToolUseID]
+			if toolName == "" {
+				// Result without a matching server_tool_use block — should not
+				// happen, but be defensive: fall back to the SDK's name constant
+				// for web_search, the only server-tool currently known.
+				toolName = "web_search"
+			}
+			result := convertWebSearchToolResult(variant)
+			storeServerToolResult(req, toolName, variant.ToolUseID, result, !hasClientToolUse)
 		}
 	}
 
@@ -409,6 +496,69 @@ func (m *Model) convertResponse(resp *anthropic.Message) (*model.LLMResponse, er
 		FinishReason:  convertStopReason(resp.StopReason),
 		TurnComplete:  true,
 	}, nil
+}
+
+// collectServerToolNames returns the names of entries in req.Tools that
+// implement AnthropicServerToolContributor. Used to filter outgoing messages
+// (so server-tool FunctionCall/Response parts replayed from history don't
+// leak as plain tool_use/tool_result blocks) and to short-circuit lookups
+// when stashing inline server-tool results.
+func collectServerToolNames(tools map[string]any) map[string]struct{} {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{})
+	for name, t := range tools {
+		if _, ok := t.(AnthropicServerToolContributor); ok {
+			out[name] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// storeServerToolResult routes one inline server-tool result back to the
+// originating tool's receiver, keyed by the Anthropic tool_use ID. The tool
+// instance must implement AnthropicServerToolResultReceiver — currently the
+// WebSearch tool is the only one. Silent no-op when the tool isn't registered
+// or doesn't implement the receiver: the FunctionCall has already been
+// surfaced, and Run will report a structured "no result" if the buffer is
+// empty.
+func storeServerToolResult(req *model.LLMRequest, toolName, toolUseID string, result map[string]any, skipFollowupTurn bool) {
+	if req == nil || req.Tools == nil {
+		return
+	}
+	t, ok := req.Tools[toolName]
+	if !ok {
+		return
+	}
+	if r, ok := t.(AnthropicServerToolResultReceiver); ok {
+		r.StoreServerToolResult(toolUseID, result, skipFollowupTurn)
+	}
+}
+
+// convertWebSearchToolResult flattens a web_search_tool_result block into a
+// FunctionResponse-friendly map. The shape mirrors what Anthropic returns: on
+// success, "results" holds an array of {url,title,page_age,encrypted_content}
+// maps; on failure, "error" carries the API's error_code so the agent can
+// tell why the search didn't run.
+func convertWebSearchToolResult(block anthropic.WebSearchToolResultBlock) map[string]any {
+	if results := block.Content.AsWebSearchResultBlockArray(); len(results) > 0 {
+		entries := make([]map[string]any, 0, len(results))
+		for _, r := range results {
+			entries = append(entries, map[string]any{
+				"url":               r.URL,
+				"title":             r.Title,
+				"page_age":          r.PageAge,
+				"encrypted_content": r.EncryptedContent,
+			})
+		}
+		return map[string]any{"results": entries}
+	}
+	errBlock := block.Content.AsResponseWebSearchToolResultError()
+	return map[string]any{"error": string(errBlock.ErrorCode)}
 }
 
 // collectServerToolContributors walks req.Tools (the map of ADK tool instances

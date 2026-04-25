@@ -9,6 +9,8 @@
 package anthropic
 
 import (
+	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -24,6 +26,24 @@ type fakeServerTool struct {
 }
 
 func (f fakeServerTool) AnthropicToolParam() anthropic.ToolUnionParam { return f.param }
+
+// fakeServerToolWithReceiver also captures results forwarded by the adapter so
+// tests can assert that web_search_tool_result blocks are routed to the right
+// tool instance keyed off the tool_use ID.
+type fakeServerToolWithReceiver struct {
+	fakeServerTool
+	stored        map[string]map[string]any
+	skipFollowups map[string]bool
+}
+
+func (f *fakeServerToolWithReceiver) StoreServerToolResult(toolUseID string, result map[string]any, skipFollowupTurn bool) {
+	if f.stored == nil {
+		f.stored = map[string]map[string]any{}
+		f.skipFollowups = map[string]bool{}
+	}
+	f.stored[toolUseID] = result
+	f.skipFollowups[toolUseID] = skipFollowupTurn
+}
 
 // Anthropic's ToolChoiceUnionParam is a discriminated union with four
 // mutually-exclusive variants (OfAuto / OfAny / OfTool / OfNone). We assert
@@ -226,4 +246,280 @@ func TestBuildMessageParams_ServerToolContributors(t *testing.T) {
 			t.Errorf("len(params.Tools) = %d, want 0", len(params.Tools))
 		}
 	})
+}
+
+// unmarshalMessage builds an anthropic.Message from a JSON literal — the SDK's
+// content union sets its variant during UnmarshalJSON based on the discriminator
+// field, so this is the supported way to construct one in tests without
+// reaching into unexported state.
+func unmarshalMessage(t *testing.T, body string) *anthropic.Message {
+	t.Helper()
+	var msg anthropic.Message
+	if err := json.Unmarshal([]byte(body), &msg); err != nil {
+		t.Fatalf("unmarshal anthropic.Message: %v", err)
+	}
+	return &msg
+}
+
+// convertResponse must surface server_tool_use blocks as FunctionCall parts so
+// the ADK can dispatch them through its normal tool flow (events, traces,
+// callbacks). Without this, conversations that use Anthropic's server-side
+// tools are missing the call/response pair and become hard to follow.
+func TestConvertResponse_ServerToolUseBlock(t *testing.T) {
+	body := `{
+		"id": "msg_1",
+		"type": "message",
+		"role": "assistant",
+		"model": "claude-test",
+		"stop_reason": "end_turn",
+		"usage": {"input_tokens": 1, "output_tokens": 2},
+		"content": [
+			{"type": "text", "text": "let me look that up"},
+			{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "weather seattle"}}
+		]
+	}`
+	msg := unmarshalMessage(t, body)
+
+	m := &Model{modelName: "test-model"}
+	resp, err := m.convertResponse(&model.LLMRequest{}, msg)
+	if err != nil {
+		t.Fatalf("convertResponse returned error: %v", err)
+	}
+
+	var fc *genai.FunctionCall
+	for _, p := range resp.Content.Parts {
+		if p.FunctionCall != nil {
+			fc = p.FunctionCall
+		}
+	}
+	if fc == nil {
+		t.Fatalf("no FunctionCall part emitted, parts=%+v", resp.Content.Parts)
+	}
+	if fc.ID != "srvtoolu_1" {
+		t.Errorf("FunctionCall.ID = %q, want %q", fc.ID, "srvtoolu_1")
+	}
+	if fc.Name != "web_search" {
+		t.Errorf("FunctionCall.Name = %q, want %q", fc.Name, "web_search")
+	}
+	if got := fc.Args["query"]; got != "weather seattle" {
+		t.Errorf("FunctionCall.Args[query] = %v, want %q", got, "weather seattle")
+	}
+}
+
+// convertResponse must hand the web_search_tool_result payload to the matching
+// tool instance in req.Tools so its Run method can echo it back to the ADK as
+// a FunctionResponse. Without the receiver hookup the surfaced FunctionCall
+// has no result to pair with and the next turn would loop with empty data.
+func TestConvertResponse_WebSearchToolResult_RoutesToReceiver(t *testing.T) {
+	body := `{
+		"id": "msg_1",
+		"type": "message",
+		"role": "assistant",
+		"model": "claude-test",
+		"stop_reason": "end_turn",
+		"usage": {"input_tokens": 1, "output_tokens": 2},
+		"content": [
+			{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "x"}},
+			{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+				{"type": "web_search_result", "url": "https://example.com", "title": "Example", "page_age": "1d", "encrypted_content": "ENC"}
+			]}
+		]
+	}`
+	msg := unmarshalMessage(t, body)
+
+	receiver := &fakeServerToolWithReceiver{
+		fakeServerTool: fakeServerTool{param: anthropic.ToolUnionParam{
+			OfWebSearchTool20250305: &anthropic.WebSearchTool20250305Param{},
+		}},
+	}
+	req := &model.LLMRequest{Tools: map[string]any{"web_search": receiver}}
+
+	m := &Model{modelName: "test-model"}
+	if _, err := m.convertResponse(req, msg); err != nil {
+		t.Fatalf("convertResponse returned error: %v", err)
+	}
+
+	stored, ok := receiver.stored["srvtoolu_1"]
+	if !ok {
+		t.Fatalf("receiver did not record result for srvtoolu_1, stored=%v", receiver.stored)
+	}
+	rawResults, ok := stored["results"].([]map[string]any)
+	if !ok {
+		t.Fatalf("stored[results] is %T, want []map[string]any", stored["results"])
+	}
+	if len(rawResults) != 1 {
+		t.Fatalf("len(results) = %d, want 1", len(rawResults))
+	}
+	if got := rawResults[0]["url"]; got != "https://example.com" {
+		t.Errorf("results[0].url = %v, want example.com", got)
+	}
+	if got := rawResults[0]["encrypted_content"]; got != "ENC" {
+		t.Errorf("results[0].encrypted_content = %v, want ENC", got)
+	}
+	// No client-side tool_use in this response, so the receiver must be told
+	// it's safe to skip the follow-up LLM turn — Anthropic already returned
+	// the model's final text inline.
+	if !receiver.skipFollowups["srvtoolu_1"] {
+		t.Errorf("expected skipFollowupTurn=true for a lone server-tool turn")
+	}
+}
+
+// When the response mixes a server tool with a client-side tool_use, the
+// receiver must be told NOT to skip the follow-up turn — the model still
+// needs to see the client tool's result on the next call. Skipping here
+// would silently lose summarization of that other tool's output.
+func TestConvertResponse_WebSearchToolResult_MixedTurn(t *testing.T) {
+	body := `{
+		"id": "msg_1",
+		"type": "message",
+		"role": "assistant",
+		"model": "claude-test",
+		"stop_reason": "tool_use",
+		"usage": {"input_tokens": 1, "output_tokens": 2},
+		"content": [
+			{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "x"}},
+			{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+				{"type": "web_search_result", "url": "https://example.com", "title": "Example", "page_age": "1d", "encrypted_content": "ENC"}
+			]},
+			{"type": "tool_use", "id": "toolu_1", "name": "my_func", "input": {}}
+		]
+	}`
+	msg := unmarshalMessage(t, body)
+
+	receiver := &fakeServerToolWithReceiver{
+		fakeServerTool: fakeServerTool{param: anthropic.ToolUnionParam{
+			OfWebSearchTool20250305: &anthropic.WebSearchTool20250305Param{},
+		}},
+	}
+	req := &model.LLMRequest{Tools: map[string]any{"web_search": receiver}}
+
+	m := &Model{modelName: "test-model"}
+	if _, err := m.convertResponse(req, msg); err != nil {
+		t.Fatalf("convertResponse returned error: %v", err)
+	}
+
+	if receiver.skipFollowups["srvtoolu_1"] {
+		t.Errorf("expected skipFollowupTurn=false for a mixed turn so the loop continues")
+	}
+}
+
+// Errors from web_search must be surfaced to the receiver as well, otherwise
+// Run would return a generic "no result" error that obscures what actually
+// happened (e.g. max_uses_exceeded). Preserving the error code lets the agent
+// react meaningfully.
+func TestConvertResponse_WebSearchToolResult_Error(t *testing.T) {
+	body := `{
+		"id": "msg_1",
+		"type": "message",
+		"role": "assistant",
+		"model": "claude-test",
+		"stop_reason": "end_turn",
+		"usage": {"input_tokens": 1, "output_tokens": 2},
+		"content": [
+			{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "x"}},
+			{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}}
+		]
+	}`
+	msg := unmarshalMessage(t, body)
+
+	receiver := &fakeServerToolWithReceiver{
+		fakeServerTool: fakeServerTool{param: anthropic.ToolUnionParam{
+			OfWebSearchTool20250305: &anthropic.WebSearchTool20250305Param{},
+		}},
+	}
+	req := &model.LLMRequest{Tools: map[string]any{"web_search": receiver}}
+
+	m := &Model{modelName: "test-model"}
+	if _, err := m.convertResponse(req, msg); err != nil {
+		t.Fatalf("convertResponse returned error: %v", err)
+	}
+
+	stored := receiver.stored["srvtoolu_1"]
+	if stored == nil {
+		t.Fatalf("error result was not stored, stored=%v", receiver.stored)
+	}
+	if got := stored["error"]; got != "max_uses_exceeded" {
+		t.Errorf("stored[error] = %v, want max_uses_exceeded", got)
+	}
+}
+
+// When the conversation history already contains FunctionCall/FunctionResponse
+// parts naming a server-side tool (because we surfaced them in a prior turn),
+// they must NOT be marshaled as plain tool_use / tool_result blocks on the way
+// back out — Anthropic would reject the request because those names map to
+// server tools and require web_search_tool_result blocks instead. Filtering
+// keeps follow-up turns working without a stateful round-trip table.
+func TestConvertContentToMessage_FiltersServerToolBlocks(t *testing.T) {
+	m := &Model{modelName: "test-model"}
+	serverNames := map[string]struct{}{"web_search": {}}
+
+	t.Run("FunctionCall for server tool is dropped", func(t *testing.T) {
+		content := &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{
+				{Text: "Looking up Seattle weather."},
+				{FunctionCall: &genai.FunctionCall{ID: "srvtoolu_1", Name: "web_search", Args: map[string]any{"query": "x"}}},
+			},
+		}
+		msg, err := m.convertContentToMessage(content, serverNames)
+		if err != nil {
+			t.Fatalf("convertContentToMessage error: %v", err)
+		}
+		if msg == nil {
+			t.Fatalf("message unexpectedly nil")
+		}
+		for _, b := range msg.Content {
+			if b.OfToolUse != nil {
+				t.Errorf("tool_use block leaked into outgoing message: %+v", b.OfToolUse)
+			}
+		}
+	})
+
+	t.Run("FunctionResponse for server tool is dropped, leaving an empty user msg as nil", func(t *testing.T) {
+		content := &genai.Content{
+			Role: "user",
+			Parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: "srvtoolu_1", Name: "web_search", Response: map[string]any{"results": []any{}}}},
+			},
+		}
+		msg, err := m.convertContentToMessage(content, serverNames)
+		if err != nil {
+			t.Fatalf("convertContentToMessage error: %v", err)
+		}
+		if msg != nil {
+			t.Errorf("expected nil message, got %+v", msg)
+		}
+	})
+
+	t.Run("non-server tool calls/responses are preserved", func(t *testing.T) {
+		content := &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{
+				{FunctionCall: &genai.FunctionCall{ID: "toolu_1", Name: "my_tool", Args: map[string]any{}}},
+			},
+		}
+		msg, err := m.convertContentToMessage(content, serverNames)
+		if err != nil {
+			t.Fatalf("convertContentToMessage error: %v", err)
+		}
+		if msg == nil || len(msg.Content) != 1 || msg.Content[0].OfToolUse == nil {
+			t.Fatalf("expected one tool_use block, got %+v", msg)
+		}
+	})
+}
+
+// collectServerToolNames is the seam buildMessageParams uses to find which
+// tool names should be filtered out of outgoing messages. Verifying it here
+// keeps the expectation localized: anything implementing the contributor
+// interface counts, anything else is ignored.
+func TestCollectServerToolNames(t *testing.T) {
+	tools := map[string]any{
+		"web_search":  fakeServerTool{},
+		"my_function": struct{}{},
+	}
+	got := collectServerToolNames(tools)
+	want := map[string]struct{}{"web_search": {}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("collectServerToolNames = %v, want %v", got, want)
+	}
 }
